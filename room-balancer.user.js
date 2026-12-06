@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         タイピング無双 フレンド対戦の戦力調整
 // @namespace    https://github.com/takesann55/typingmusou-room-balancer
-// @version      1.0.0
+// @version      1.1.0
 // @description  直近の平均打鍵速度から、対戦席の入れ替えまたはチーム別HP倍率を計算します。
 // @match        https://typingmusou.com/*
 // @run-at       document-idle
@@ -48,17 +48,18 @@
     while (rules && typeof rules.memoizedProps?.onDraftChange !== 'function') rules = rules.return;
     const props = rules?.memoizedProps;
     requireThat(props && ['1v1', '2v2'].includes(props.format), 'ルール画面の仕様を確認できません。');
-    requireThat(props.isHost && !props.locked, '待機中のルームホストが操作できます。');
+    requireThat(!props.locked, 'ルームが待機中のときに計算できます。');
     const seating = findFiber(root, f => {
       const p = f.memoizedProps;
       return p?.format === props.format && Array.isArray(p.seats) && typeof p.onMove === 'function';
     })?.memoizedProps;
-    requireThat(seating?.canManage && seating.myUserId, 'ホストの座席情報を取得できません。');
+    requireThat(seating?.myUserId, 'ルームの座席情報を取得できません。');
+    const canApply = !!(props.isHost && seating.canManage);
     const section = hpSection(dialog);
     const sliders = [...(section?.querySelectorAll('input[type="range"]') ?? [])];
     const apply = findFiber(rules, f => typeof f.memoizedProps?.onApply === 'function' &&
       Object.hasOwn(f.memoizedProps, 'info') && !f.memoizedProps.disabled)?.memoizedProps.onApply;
-    requireThat(sliders.length === 2 && sliders.every(s => !s.disabled) && apply,
+    requireThat(sliders.length === 2 && (!canApply || (sliders.every(s => !s.disabled) && apply)),
       'HP倍率の操作欄を確認できません。');
     const hp = sliders.map(s => Number(s.value));
     const seats = [...seating.seats].filter(s => !s.disabled && s.occupant)
@@ -67,33 +68,49 @@
       seats.length <= 4 && new Set(idsOf(seats)).size === seats.length &&
       seats.some(s => s.team === 1) && seats.some(s => s.team === 2), '両チームに対戦者がそろってから計算してください。');
     const layout = seating.seats.map(s => [s.team,s.slotIndex,!!s.disabled]).sort();
-    const signature = JSON.stringify([location.pathname, props.format, seating.myUserId, layout,
+    const signature = JSON.stringify([location.pathname, props.format, seating.myUserId, canApply, layout,
       seats.map(s => [s.team,s.slotIndex]), props.rules, hp]);
-    return {root, seats, seating, rules:props.rules, format:props.format, hp, sliders, apply, signature};
+    return {root, seats, seating, canApply, rules:props.rules, format:props.format, hp, sliders, apply, signature};
   }
 
   function hpSection(dialog) {
     return dialog.querySelector('img[src*="/room-rules/hp-balance"]')?.closest('section') ?? null;
   }
 
+  const characterNames = new Map(Object.entries({
+    samurai:'侍', ninja:'忍者', busou:'武僧', yamabushi:'山伏', miko:'巫女', onmyoji:'陰陽師',
+    hannya:'般若', oni:'鬼', tengu:'天狗', raijin:'雷神', fujin:'風神', shogun:'将軍', kyuubi:'九尾', seiryu:'青龍'
+  }));
+
+  function profileStats(profile, occupant) {
+    requireThat(profile?.id === occupant.userId, occupant.username + ' のプロフィールを確認できません。');
+    const growth = profile.growth;
+    const recentWpm = growth?.recent?.avgWpm;
+    const ready = growth?.ready === true && Number.isFinite(recentWpm) && recentWpm > 0;
+    const wpm = ready ? recentWpm : profile.perf?.avgWpm;
+    requireThat(Number.isFinite(wpm) && wpm > 0, occupant.username + ' の平均WPMがまだありません。');
+    let source = ready ? '直近10戦平均' : '今季平均・暫定';
+    if (!ready && growth?.ready === false && Number.isInteger(growth.required) &&
+        Number.isInteger(growth.battles) && growth.required > growth.battles) {
+      source += '／比較表示まであと' + (growth.required - growth.battles) + '戦';
+    }
+    const charId = profile.equip?.charId || 'samurai';
+    const star = profile.enhancements?.[charId]?.star ?? 0;
+    const character = (characterNames.get(charId) ?? charId) + ' ★' + star;
+    return {wpm, source, character};
+  }
+
   async function recent(room) {
-    const players = new Map();
-    const others = room.seats.filter(s => s.occupant.userId !== room.seating.myUserId);
-    await Promise.all(others.map(async ({occupant}) => {
-      const response = await fetch('/api/battle/handicap?opponentId=' + encodeURIComponent(occupant.userId),
-        {credentials:'same-origin', cache:'no-store', signal:AbortSignal.timeout(10000)});
-      requireThat(response.ok, '速度記録を取得できません（HTTP ' + response.status + '）。');
-      const data = await response.json();
-      players.set(occupant.userId, data.opponent);
-      if (data.me) players.set(room.seating.myUserId, data.me);
+    const entries = await Promise.all(room.seats.map(async ({occupant}) => {
+      const url = new URL('/api/user/public-profile', location.origin);
+      url.searchParams.set('userId', occupant.userId);
+      const response = await fetch(url, {
+        credentials:'same-origin', cache:'no-store', signal:AbortSignal.timeout(10000)
+      });
+      requireThat(response.ok, occupant.username + ' のプロフィールを取得できません（HTTP ' + response.status + '）。');
+      return [occupant.userId, profileStats(await response.json(), occupant)];
     }));
-    const missing = room.seats.filter(({occupant}) => {
-      const p = players.get(occupant.userId);
-      return !Number.isFinite(p?.wpm) || p.wpm <= 0 || !Number.isInteger(p.games) || p.games < 1;
-    });
-    requireThat(!missing.length, '直近の有効な速度を取得できません：' +
-      missing.map(s => s.occupant.username).join('、'));
-    return players;
+    return new Map(entries);
   }
 
   function strength(seats, ids, players, hp) {
@@ -246,7 +263,7 @@
     async function preview(mode) {
       if (busy) return;
       setBusy(true);
-      message('対戦席のプレイヤーの直近速度を取得中…');
+      message('対戦席のプレイヤーのプロフィールを取得中…');
       try {
         const room = readRoom(dialog);
         requireThat(equal(readHp(room.rules), room.hp), '手動で変更したHP倍率の反映後に計算してください。');
@@ -255,26 +272,26 @@
         assertCurrent(dialog, room, ids);
         const plan = solve(room, players, mode);
         const before = strength(room.seats, ids, players, room.hp);
-        const lines = ['推定戦力 ＝ 各チームの直近平均速度の合計 × HP倍率'];
+        const lines = ['推定戦力 ＝ メンバーの平均WPMの合計 × チームのHP倍率'];
         for (const team of [1,2]) {
           const seats = room.seats.map((s,i) => ({s,id:plan.order[i]})).filter(x => x.s.team === team);
           const names = seats.map(({s,id}) => {
             const who = room.seats[ids.indexOf(id)].occupant;
             const tag = room.format === '2v2' ? (s.slotIndex === 0 ? '先発 ' : '控え ') : '';
             const p = players.get(id);
-            return tag + who.username + '（' + fmt(p.wpm) + '字/分・' + p.games + '戦）';
+            return tag + who.username + '（' + p.source + ' ' + fmt(p.wpm) + ' WPM／' + p.character + '）';
           });
           const t = team-1;
           lines.push('チーム' + team + '　' + names.join('、') +
             '\n　HP ×' + room.hp[t].toFixed(1) + ' → ×' + plan.hp[t].toFixed(1) +
             '　推定戦力 ' + fmt(before[t]) + ' → ' + fmt(plan.power[t]));
         }
-        if (ids.some(id => players.get(id).games < 3)) lines.push('3戦未満のプレイヤーを含むため、速度は暫定値です。');
         lines.push('推定戦力差　' + fmt(100*gap(before)) + '% → ' + fmt(100*gap(plan.power)) + '%');
         const changed = !equal(ids,plan.order) || !equal(room.hp,plan.hp);
         if (!changed) lines.push('現在の設定が最も均等です。');
         message(lines.join('\n'));
-        if (changed) info.append(button(mode === 'seats' ? 'この編成に入れ替える' : 'このHP倍率を適用', async event => {
+        if (changed && !room.canApply) info.append(element('p', '変更はルームホストが適用できます。'));
+        if (changed && room.canApply) info.append(button(mode === 'seats' ? 'この編成に入れ替える' : 'このHP倍率を適用', async event => {
           if (busy) return;
           event.currentTarget.disabled = true;
           setBusy(true);
